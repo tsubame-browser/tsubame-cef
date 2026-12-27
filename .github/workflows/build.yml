@@ -38,7 +38,7 @@ jobs:
           test "$HOST_TYPE" = github-hosted
           echo "HOST_TYPE=$HOST_TYPE" >> "$GITHUB_ENV"
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v6
