@@ -1,0 +1,178 @@
+name: Build macOS arm64 CEF
+run-name: CEF ${{ inputs.variant }} for macOS arm64
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Compare otherwise identical builds
+        type: choice
+        options: [size, baseline]
+        default: size
+        required: true
+      publish:
+        description: Publish the SDK as a public GitHub prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: cef-${{ inputs.variant }}
+  cancel-in-progress: false
+env:
+  VARIANT: ${{ inputs.variant }}
+  BUILD_UNTIL_MINUTE: "300"
+
+jobs:
+  part1:
+    if: github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "1", PREVIOUS: "" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: &build
+      - name: Check environment and start clock
+        env:
+          HOST_TYPE: ${{ runner.environment }}
+        run: |
+          test "$HOST_TYPE" = github-hosted
+          echo "HOST_TYPE=$HOST_TYPE" >> "$GITHUB_ENV"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: scripts/cef-build.sh config
+      - name: Prepare disposable macOS runner
+        run: scripts/cef-build.sh prepare
+      - if: env.PREVIOUS == ''
+        run: scripts/cef-build.sh fetch
+      - if: env.PREVIOUS != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: checkpoint-${{ env.PREVIOUS }}
+          path: ${{ runner.temp }}/cef-state
+      - if: env.PREVIOUS != ''
+        run: scripts/cef-build.sh restore
+      - id: compile
+        run: scripts/cef-build.sh build
+      - if: steps.compile.outputs.status == 'running'
+        run: scripts/cef-build.sh save
+      - if: steps.compile.outputs.status == 'running'
+        uses: actions/upload-artifact@v7
+        with:
+          name: checkpoint-${{ env.PART }}
+          path: ${{ runner.temp }}/cef-state/
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - if: steps.compile.outputs.status == 'running' && env.PART == '8'
+        run: |
+          echo "::error::Build still incomplete after eight jobs"
+          exit 1
+      - if: steps.compile.outputs.status == 'finished'
+        run: |
+          scripts/cef-build.sh distrib
+          cat "$RUNNER_TEMP"/cef-distrib/*.sha256 >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.compile.outputs.status == 'finished'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdk-${{ inputs.variant }}
+          path: ${{ runner.temp }}/cef-distrib/
+          retention-days: 7
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+
+  part2:
+    needs: part1
+    if: needs.part1.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "2", PREVIOUS: "1" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part3:
+    needs: part2
+    if: needs.part2.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "3", PREVIOUS: "2" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part4:
+    needs: part3
+    if: needs.part3.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "4", PREVIOUS: "3" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part5:
+    needs: part4
+    if: needs.part4.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "5", PREVIOUS: "4" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part6:
+    needs: part5
+    if: needs.part5.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "6", PREVIOUS: "5" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part7:
+    needs: part6
+    if: needs.part6.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "7", PREVIOUS: "6" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  part8:
+    needs: part7
+    if: needs.part7.outputs.status == 'running'
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env: { PART: "8", PREVIOUS: "7" }
+    outputs: { status: "${{ steps.compile.outputs.status }}" }
+    steps: *build
+
+  release:
+    needs: [part1, part2, part3, part4, part5, part6, part7, part8]
+    if: >-
+      !cancelled() && !failure() && inputs.publish &&
+      contains(needs.*.outputs.status, 'finished')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-${{ inputs.variant }}
+          path: sdk
+      - name: Publish versioned SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd sdk
+          sha256sum -c *.sha256
+          tag="sdk-$VARIANT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Apple Silicon CEF $VARIANT ($GITHUB_RUN_ID)" \
+            --notes-file "$(echo *.sha256)" ./*.tar.gz ./*.sha256 args.gn
+          echo "Tag: $tag" >> "$GITHUB_STEP_SUMMARY"
+          cat ./*.sha256 >> "$GITHUB_STEP_SUMMARY"
